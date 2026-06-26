@@ -301,6 +301,77 @@ class TestFinalCleanupEditFloodControl:
         assert adapter.send.call_count == 1
         assert adapter.edit_message.call_count >= 1
 
+    @pytest.mark.asyncio
+    async def test_failed_final_edit_does_not_mark_undelivered_tail(self):
+        adapter = _make_adapter()
+        adapter.edit_message = AsyncMock(return_value=SimpleNamespace(
+            success=False,
+            error="Flood control exceeded. Retry in 12 seconds",
+        ))
+        consumer = GatewayStreamConsumer(
+            adapter=adapter,
+            chat_id="chat",
+            config=StreamConsumerConfig(
+                edit_interval=10.0, buffer_threshold=10_000, cursor=" ▉",
+            ),
+        )
+        await consumer._send_or_edit("visible prefix ▉")
+
+        ok = await consumer._send_or_edit(
+            "visible prefix plus unsent tail",
+            finalize=True,
+        )
+
+        assert ok is False
+        assert consumer.final_response_sent is False
+        assert consumer.final_content_delivered is False
+
+    @pytest.mark.asyncio
+    async def test_cancel_after_successful_final_edit_keeps_content_delivered(self):
+        """If Telegram's first final edit lands, a later cancelled finalize pass
+        must not make gateway.run send the same final text again.
+
+        Telegram uses REQUIRES_EDIT_FINALIZE, so after the got_done edit succeeds
+        the consumer may attempt a second finalize edit. If that second request
+        stalls and the gateway cancels the stream task, the final text is already
+        visible and must be reflected by final_content_delivered.
+        """
+        adapter = _make_adapter()
+        adapter.REQUIRES_EDIT_FINALIZE = True
+        second_finalize_started = asyncio.Event()
+        edit_calls = 0
+
+        async def edit_message(**kwargs):
+            nonlocal edit_calls
+            edit_calls += 1
+            if edit_calls == 1:
+                return SimpleNamespace(success=True, message_id="initial_preview")
+            if edit_calls == 2:
+                second_finalize_started.set()
+                await asyncio.Event().wait()
+            return SimpleNamespace(success=False, error="cancelled")
+
+        adapter.edit_message = AsyncMock(side_effect=edit_message)
+        consumer = GatewayStreamConsumer(
+            adapter=adapter,
+            chat_id="chat",
+            config=StreamConsumerConfig(
+                edit_interval=0.01, buffer_threshold=5, cursor=" ▉",
+            ),
+        )
+
+        final_text = "The final answer is already on screen."
+        consumer.on_delta(final_text)
+        task = asyncio.create_task(consumer.run())
+        await asyncio.sleep(0.05)  # preview lands with cursor
+
+        consumer.finish()
+        await asyncio.wait_for(second_finalize_started.wait(), timeout=1.0)
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+
+        assert edit_calls >= 2
+        assert consumer.final_content_delivered is True
 
 class TestStreamConsumerConfigFreshFinalField:
     """The dataclass field must exist and default to 0 (disabled)."""
