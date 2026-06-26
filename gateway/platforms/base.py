@@ -7153,39 +7153,33 @@ class BasePlatformAdapter(ABC):
         return content
     
     @staticmethod
-    def truncate_message(
+    def truncate_message_with_source_offsets(
         content: str,
         max_length: int = 4096,
         len_fn: Optional["Callable[[str], int]"] = None,
-    ) -> List[str]:
-        """
-        Split a long message into chunks, preserving code block boundaries.
+    ) -> List[Tuple[str, int]]:
+        """Split a long message and retain each chunk's source end offset.
 
-        When a split falls inside a triple-backtick code block, the fence is
-        closed at the end of the current chunk and reopened (with the original
-        language tag) at the start of the next chunk.  Multi-chunk responses
-        receive indicators like ``(1/3)``.
+        The returned offset is the end position in the original ``content`` for
+        the user-authored text represented by that chunk. Synthetic text added
+        for transport safety, such as code-fence reopen/close wrappers and
+        ``(1/N)`` indicators, is intentionally excluded from the offset.
 
-        Args:
-            content: The full message content
-            max_length: Maximum length per chunk (platform-specific)
-            len_fn: Optional length function for measuring string length.
-                     Defaults to ``len`` (Unicode code-points).  Pass
-                     ``utf16_len`` for platforms that measure message
-                     length in UTF-16 code units (e.g. Telegram).
-
-        Returns:
-            List of message chunks
+        This is useful for adapters that partially deliver an overflow response
+        and later need to send *only* the missing tail. Reconstructing a prefix
+        by concatenating rendered chunks is unsafe because this splitter strips
+        whitespace at chunk boundaries.
         """
         _len = len_fn or len
         if _len(content) <= max_length:
-            return [content]
+            return [(content, len(content))]
 
         INDICATOR_RESERVE = 10   # room for " (XX/XX)"
         FENCE_CLOSE = "\n```"
 
-        chunks: List[str] = []
+        chunks: List[Tuple[str, int]] = []
         remaining = content
+        source_pos = 0
         # When the previous chunk ended mid-code-block, this holds the
         # language tag (possibly "") so we can reopen the fence.
         carry_lang: Optional[str] = None
@@ -7225,7 +7219,7 @@ class BasePlatformAdapter(ABC):
                                 _final_lang = _tag.split()[0] if _tag else ""
                     if _final_in_code:
                         final_chunk += FENCE_CLOSE
-                chunks.append(final_chunk)
+                chunks.append((final_chunk, len(content)))
                 break
 
             # Find a natural split point (prefer newlines, then spaces).
@@ -7286,7 +7280,11 @@ class BasePlatformAdapter(ABC):
                         split_at = safe_split
 
             chunk_body = remaining[:split_at]
-            remaining = remaining[split_at:].lstrip()
+            source_pos += split_at
+            after_chunk = remaining[split_at:]
+            stripped_after_chunk = after_chunk.lstrip()
+            source_pos += len(after_chunk) - len(stripped_after_chunk)
+            remaining = stripped_after_chunk
 
             full_chunk = prefix + chunk_body
 
@@ -7312,13 +7310,37 @@ class BasePlatformAdapter(ABC):
             else:
                 carry_lang = None
 
-            chunks.append(full_chunk)
+            chunks.append((full_chunk, source_pos))
 
         # Append chunk indicators when the response spans multiple messages
         if len(chunks) > 1:
             total = len(chunks)
             chunks = [
-                f"{chunk} ({i + 1}/{total})" for i, chunk in enumerate(chunks)
+                (f"{chunk} ({i + 1}/{total})", source_end)
+                for i, (chunk, source_end) in enumerate(chunks)
             ]
 
         return chunks
+
+    @staticmethod
+    def truncate_message(
+        content: str,
+        max_length: int = 4096,
+        len_fn: Optional["Callable[[str], int]"] = None,
+    ) -> List[str]:
+        """
+        Split a long message into chunks, preserving code block boundaries.
+
+        When a split falls inside a triple-backtick code block, the fence is
+        closed at the end of the current chunk and reopened (with the original
+        language tag) at the start of the next chunk.  Multi-chunk responses
+        receive indicators like ``(1/3)``.
+        """
+        return [
+            chunk
+            for chunk, _source_end in BasePlatformAdapter.truncate_message_with_source_offsets(
+                content,
+                max_length,
+                len_fn=len_fn,
+            )
+        ]

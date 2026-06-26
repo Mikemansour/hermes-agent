@@ -5335,6 +5335,26 @@ class TelegramAdapter(BasePlatformAdapter):
                     except Exception as send_err:
                         retry_after = getattr(send_err, "retry_after", None)
                         if retry_after is not None or "retry after" in str(send_err).lower():
+                            wait = float(retry_after) if retry_after is not None else 1.0
+                            is_stream_delivery = bool(
+                                metadata
+                                and (
+                                    metadata.get("expect_edits")
+                                    or metadata.get("stream_final")
+                                )
+                            )
+                            if is_stream_delivery and wait > 5.0:
+                                logger.warning(
+                                    "[%s] Telegram flood control on stream send %.1fs; failing fast to avoid duplicate final delivery: %s",
+                                    self.name,
+                                    wait,
+                                    send_err,
+                                )
+                                return SendResult(
+                                    success=False,
+                                    error=f"flood_control:{wait}",
+                                    retryable=True,
+                                )
                             if _send_attempt < 2:
                                 wait = float(retry_after) if retry_after is not None else 1.0
                                 safe_send_error = _redact_telegram_error_text(send_err)
@@ -5684,13 +5704,15 @@ class TelegramAdapter(BasePlatformAdapter):
         Falls back to ``SendResult(success=False)`` only if even the first-
         chunk edit fails — that's a real adapter problem, not an overflow.
         """
-        chunks = self.truncate_message(
+        chunk_spans = self.truncate_message_with_source_offsets(
             content, self.MAX_MESSAGE_LENGTH, len_fn=utf16_len,
         )
+        chunks = [chunk for chunk, _source_end in chunk_spans]
         if len(chunks) <= 1:
             # Defensive: shouldn't happen given the caller's pre-flight, but
             # if truncate_message returned a single chunk just edit normally.
             chunks = [content]
+            chunk_spans = [(content, len(content))]
 
         # Step 1 — edit the existing message with the first chunk.
         first_chunk = chunks[0]
@@ -5746,10 +5768,10 @@ class TelegramAdapter(BasePlatformAdapter):
         # are already correctly sized).  Best-effort MarkdownV2 with plain
         # fallback, mirroring send().
         continuation_ids: list[str] = []
-        delivered_chunks = [first_chunk]
+        delivered_source_end = chunk_spans[0][1]
         prev_id = message_id
         thread_id = self._metadata_thread_id(metadata)
-        for chunk in chunks[1:]:
+        for chunk_index, chunk in enumerate(chunks[1:], start=1):
             sent_msg = None
             reply_to_id = int(prev_id) if prev_id else None
             thread_kwargs = self._thread_kwargs_for_send(
@@ -5828,10 +5850,8 @@ class TelegramAdapter(BasePlatformAdapter):
                     "[%s] Overflow split: stopped at %d/%d chunks delivered",
                     self.name, 1 + len(continuation_ids), len(chunks),
                 )
-                delivered_prefix = "".join(
-                    re.sub(r" \(\d+/\d+\)$", "", delivered)
-                    for delivered in delivered_chunks
-                )
+                delivered_prefix = content[:delivered_source_end]
+                remaining_text = content[delivered_source_end:].lstrip()
                 return SendResult(
                     success=False,
                     message_id=prev_id,
@@ -5842,14 +5862,16 @@ class TelegramAdapter(BasePlatformAdapter):
                         "delivered_chunks": 1 + len(continuation_ids),
                         "total_chunks": len(chunks),
                         "last_message_id": prev_id,
+                        "delivered_source_end": delivered_source_end,
                         "delivered_prefix": delivered_prefix,
+                        "remaining_text": remaining_text,
                         "continuation_message_ids": tuple(continuation_ids),
                     },
                     continuation_message_ids=tuple(continuation_ids),
                 )
             new_id = str(getattr(sent_msg, "message_id", "")) or prev_id
             continuation_ids.append(new_id)
-            delivered_chunks.append(chunk)
+            delivered_source_end = chunk_spans[chunk_index][1]
             prev_id = new_id
 
         last_id = continuation_ids[-1] if continuation_ids else message_id

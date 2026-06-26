@@ -250,6 +250,8 @@ class GatewayStreamConsumer:
         self._last_edit_overflowed = False
         self._fallback_final_send = False
         self._fallback_prefix = ""
+        self._fallback_remaining_text: Optional[str] = None
+        self._fallback_remaining_scope_text: Optional[str] = None
         # True when fallback is sending only the missing tail after a partial
         # Telegram overflow delivery.  In that case the already-visible prefix
         # is intentional content, not a stale preview to delete.
@@ -345,6 +347,7 @@ class GatewayStreamConsumer:
             meta["expect_edits"] = True
         if final:
             meta["notify"] = True
+            meta["stream_final"] = True
         return meta or None
 
     @property
@@ -587,6 +590,8 @@ class GatewayStreamConsumer:
         self._last_sent_text = ""
         self._fallback_final_send = False
         self._fallback_prefix = ""
+        self._fallback_remaining_text = None
+        self._fallback_remaining_scope_text = None
         self._fallback_preserve_partial_messages = False
         self._segment_preview_message_ids = set()
         # #29346: a tool/segment boundary means what we delivered was an interim
@@ -1003,6 +1008,8 @@ class GatewayStreamConsumer:
                             self._message_id = None
                             self._fallback_final_send = False
                             self._fallback_prefix = ""
+                            self._fallback_remaining_text = None
+                            self._fallback_remaining_scope_text = None
                             if not self._accumulated:
                                 continue
 
@@ -1311,6 +1318,11 @@ class GatewayStreamConsumer:
 
     def _continuation_text(self, final_text: str) -> str:
         """Return only the part of final_text the user has not already seen."""
+        if self._fallback_remaining_text is not None:
+            scope_text = self._fallback_remaining_scope_text
+            if scope_text and final_text.startswith(scope_text):
+                return self._fallback_remaining_text + final_text[len(scope_text):]
+            return self._fallback_remaining_text
         prefix = self._fallback_prefix or self._visible_prefix()
         if prefix and final_text.startswith(prefix):
             return final_text[len(prefix):].lstrip()
@@ -1576,6 +1588,8 @@ class GatewayStreamConsumer:
         self._record_turn_final_payload(final_text)
         self._last_sent_text = chunks[-1]
         self._fallback_prefix = ""
+        self._fallback_remaining_text = None
+        self._fallback_remaining_scope_text = None
         self._fallback_preserve_partial_messages = False
 
     async def _send_empty_fallback_final(self, final_text: str) -> str:
@@ -2037,6 +2051,7 @@ class GatewayStreamConsumer:
         self._last_sent_text = text
         if is_turn_final:
             self._final_response_sent = True
+            self._final_content_delivered = True
         return True
 
     async def _suppress_silence_marker(self) -> None:
@@ -2269,6 +2284,8 @@ class GatewayStreamConsumer:
                             self._last_sent_text = text
                         # Successful edit — reset flood strike counter
                         self._flood_strikes = 0
+                        if finalize and is_turn_final:
+                            self._final_content_delivered = True
                         return True
                     else:
                         immediate_final_fallback = False
@@ -2309,6 +2326,13 @@ class GatewayStreamConsumer:
                                 or self._message_id
                             )
                             delivered_prefix = raw_response.get("delivered_prefix")
+                            remaining_text = raw_response.get("remaining_text")
+                            if isinstance(remaining_text, str):
+                                self._fallback_remaining_text = remaining_text
+                                self._fallback_remaining_scope_text = text
+                            else:
+                                self._fallback_remaining_text = None
+                                self._fallback_remaining_scope_text = None
                             if isinstance(delivered_prefix, str) and delivered_prefix:
                                 self._last_sent_text = delivered_prefix
                                 self._fallback_prefix = delivered_prefix
@@ -2427,6 +2451,8 @@ class GatewayStreamConsumer:
                     # gets closed off — the next tool fires into a new
                     # bubble below, preserving chronological order.
                     self._notify_new_message()
+                    if finalize and is_turn_final:
+                        self._final_content_delivered = True
                     return True
                 else:
                     # Initial send failed — disable streaming for this session
