@@ -1,134 +1,106 @@
 # Managed Local Agent Runtime Design
 
 **Date:** 2026-07-27
-**Status:** Approved for GStack issue/spec/autoplan review
+**Status:** Revised after GStack CEO → Design → Engineering → DevEx review; awaiting fresh-chair PASS
 **Target:** Hermes Agent current `main`
-**Issue type:** P2 feature / observability and control gap
+**Tracked issue:** [#72676](https://github.com/NousResearch/hermes-agent/issues/72676)
+**Upstream truth:** `P3` + `needs-decision`; this document does not claim maintainer approval or priority
 
 ## 1. Problem
 
-Hermes exposes `/agents` as the canonical operator view for active work, but its current implementations only inspect state owned inside the current Hermes process:
+Hermes `/agents` surfaces inspect state owned by the current Hermes process: `process_registry`, active gateway turns, background jobs, and delegations. A trusted external runtime may be healthy and productive while remaining invisible because Hermes has no typed identity, lifecycle, control, or audit record for it.
 
-- CLI `/agents` reads `process_registry` plus asynchronous `delegate_task` state.
-- Gateway `/agents` reads gateway-local process and delegation state.
-- TUI/Desktop RPC `agents.list` reads `process_registry`.
+The live GBrain Codex Goal demonstrates the gap: an external persistent controller, tmux supervisor, watchdog, progress artifact, and Telegram intervention loop exist, but Hermes cannot reliably inspect, prompt, pause, resume, cancel, or stop that runtime through one control plane.
 
-A persistent external runtime can therefore be healthy, supervised, and productive while being absent from every Hermes agent surface. The live Codex Goal used for the GBrain CLI migration demonstrates the gap: a tmux-hosted Codex process, durable goal, watchdog, Git progress, and Telegram intervention loop all exist, but Hermes has no typed lifecycle record for that runtime.
+This is not a request to scrape tmux into `/agents`. It is a provider-neutral managed-runtime contract. Hermes owns durable identity, state, authorization, operation fencing, audit, aggregation, and operator projections. Providers own transport-specific evidence and controls.
 
-This is not only a display defect. Because external runtimes have no first-class control contract, operators cannot reliably inspect, prompt, pause, resume, cancel, or stop them through Hermes. Bespoke supervisors become hidden parallel control planes.
+## 2. Related work and boundary
 
-## 2. Context and related work
+This is a scoped child of `#26675`, `#18420`, `#18493`, `#24380`, `#5394`, `#58725`, and `#53769`. It salvages useful durable-handle, lease, and test ideas from closed PR `#18493` while excluding its model-facing `agent_control` tool.
 
-This design is a scoped implementation child of existing upstream direction:
+V1 does not replace `delegate_task` or `process_registry`; add workflow DAGs; route threads directly to runtimes; discover arbitrary executables/PIDs/tmux targets/workdirs; add a model-facing tool; implement remote ACP transport; enable group mutation by default; or add a 3D Office UI.
 
-- `#26675` — Managed Agent Runtime contracts on top of `agent_control`, Kanban, and SessionDB.
-- `#18420` — named persistent specialist profiles with runtime integrity and observability.
-- `#18493` — closed `agent_control` implementation that introduced durable handles, runs, and leases, but is absent from current main and intentionally omitted reliable cancellation.
-- `#24380` — explicit external-agent routing from messaging gateways.
-- `#5394` — thread-bound external runtimes.
-- `#58725` — dashboard Office view for active agents.
-- `#53769` — extension surface for external-process runtime drivers.
+## 3. Principles
 
-The proposal does not add workflow DAG execution, replace `delegate_task`, or bind messaging threads directly to an external runtime. It establishes the missing durable runtime/control substrate those features can later consume.
+1. **One control plane, many providers.** Hermes owns durable truth; adapters own provider transport.
+2. **Narrow core.** Core ships contracts, store, service, projections, and fake provider only. The Codex adapter is a standalone plugin repository.
+3. **Prompt-cache neutral.** Runtime state is queried on demand and never injected into stable prompt bytes.
+4. **Structured controls.** Chat/model input cannot become a shell command, raw target, PID, path, or tmux selector.
+5. **Capability fail-closed.** Unsupported or unproven controls are unavailable.
+6. **Observation differs from mutation.** Reads may retry; ambiguous writes never auto-retry.
+7. **Uncertainty is durable state.** An unknown outcome fences later mutation until reconciled.
+8. **Operator identity is host-derived.** Request bodies cannot choose actor/source.
+9. **Lifecycle truth is structured evidence.** Tmux may supervise a provider process or accept bounded typed input in the external plugin, but pane text, scrollback, prompt markers, and terminal liveness are never canonical lifecycle or outcome evidence.
+10. **Upstream labels are authoritative.** P0/P1 below describe implementation readiness, not issue priority.
 
-## 3. Design principles
+## 4. Domain model
 
-1. **One control plane, multiple providers.** Hermes owns lifecycle truth, leases, audit history, authorization, and operator rendering. Providers own transport-specific behavior.
-2. **Durable across gateway restarts.** Managed runtime visibility cannot depend on an in-memory registry.
-3. **Capability-based control.** Unsupported operations fail closed; no provider is assumed to implement every action.
-4. **Observation and mutation are distinct.** Read-only inspection may retry safely; ambiguous mutations must not auto-retry.
-5. **Narrow core.** No new model-facing tool is added in V1. The feature appears through CLI/gateway commands, RPC/API surfaces, and a plugin ABC.
-6. **Provider adapters stay at the edge.** Hermes core ships the generic contract and a deterministic fake adapter. Codex-specific behavior ships as a standalone external plugin.
-7. **Prompt-cache neutral.** Runtime state is queried on demand and is never injected into the stable system prompt.
-8. **No shell-shaped control API.** Chat text never becomes an executable command line.
+### 4.1 Vocabulary
 
-## 4. Architecture
+- **Agent:** stable logical identity configured by the operator.
+- **Runtime:** one provider-owned external session for an agent.
+- **Run:** bounded objective/turn executed by a runtime.
+- **Operation:** one requested control action.
 
-### 4.1 Core entities
+V1 permits exactly one current runtime per agent. Historical handles remain for audit. All mutation resolves `agent_id` to one current `runtime_id` transactionally; zero or multiple targets fail closed.
 
-#### ManagedAgent
+### 4.2 Independent state axes
 
-A stable logical identity visible to operators.
-
-Fields:
-
-- `agent_id`
-- `display_name`
-- `provider`
-- `profile`
-- `created_at`
-- `created_by`
-- `enabled`
-- redacted labels/metadata
-
-#### RuntimeHandle
-
-A provider-owned external session attached to an agent.
-
-Fields:
-
-- `runtime_id`
-- `agent_id`
-- `provider_handle`
-- `status`
-- `capabilities`
-- `started_at`
-- `updated_at`
-- `heartbeat_at`
-- `lease_owner`
-- `lease_expires_at`
-- sanitized current action, phase/gate, next action, and block reason
-
-#### ManagedRun
-
-A bounded objective or turn executed by a runtime.
-
-Fields:
-
-- `run_id`
-- `runtime_id`
-- `objective`
-- `status`
-- `requested_at`, `started_at`, `ended_at`
-- `idempotency_key`
-- sanitized result/error metadata
-
-#### RuntimeEvent
-
-An append-only audit and lifecycle record.
-
-Fields:
-
-- monotonically ordered `event_id`
-- agent/runtime/run identity
-- event type
-- actor and source surface
-- timestamp
-- sanitized payload
-- command outcome
-
-### 4.2 Canonical states
+The axes are stored and rendered independently.
 
 ```text
-registered -> starting -> running <-> paused
-                          |-> blocked
-                          |-> completed
-                          |-> failed
-                          |-> cancelled
-                          |-> stopped
-
-Any nominally live state -> stale when its lease/heartbeat expires.
+runtime_status: registered | starting | running | paused | stopped
+run_status:     idle | queued | running | blocked | completed | failed | cancelled | outcome_unknown
+health:         unknown | healthy | degraded | stale | unavailable | provider_missing
+control_state:  ready | busy | unsupported | unauthorized | disabled | group_denied | control_uncertain
 ```
 
-`cancelled` means the current run/turn was cancelled. `stopped` means the external runtime itself was terminated. They are not aliases.
+- `cancelled` applies to a run; `stopped` applies to a runtime.
+- Stale retains the last known runtime/run state and changes only health.
+- Missing/incompatible provider retains persisted state, sets health unavailable/provider_missing, and disables control.
+- `outcome_unknown` sets `control_uncertain`; all mutations are rejected until provider evidence or a separately confirmed operator rescue clears the fence.
 
-### 4.3 Provider adapter ABC
+### 4.3 Entities
 
-The core defines an abstract provider contract with typed inputs and outcomes:
+**ManagedAgent**
+- `agent_id`, `display_name`, `provider_name`, `provider_alias`, `profile`
+- `enabled`, `created_at`, `created_by`
+- sanitized labels/metadata
+
+**RuntimeHandle**
+- `runtime_id`, `agent_id`, private provider reference, public provider metadata
+- `runtime_status`, `health`, `control_state`, capabilities
+- `runtime_version`, `provider_generation`, `active_run_id`
+- `started_at`, `updated_at`, `observed_at`, `persisted_at`, `last_inspected_at`, `heartbeat_at`, `last_reconciled_at`
+- `reconciler_owner`, `reconciler_generation`, `reconciler_expires_at`
+- `mutation_owner`, `mutation_fence_token`, `mutation_lease_expires_at`
+- `control_uncertain_since`, last unknown operation
+- sanitized action, phase/gate, next action, and block reason
+
+**ManagedRun**
+- `run_id`, `runtime_id`, objective, `run_status`
+- requested/started/ended timestamps
+- sanitized result/error metadata
+
+**ControlOperation**
+- `operation_id`, runtime/run target, action, normalized payload hash
+- host-derived actor/source, idempotency scope/key/fingerprint
+- confirmation challenge ID, fence token, control status
+- requested/started/finished timestamps and sanitized outcome
+
+**RuntimeEvent**
+- monotonic event ID; agent/runtime/run/operation identity
+- event type, host-derived actor/source, timestamp
+- sanitized payload and outcome
+
+## 5. Provider contract and compatibility
+
+Core publishes `MANAGED_RUNTIME_API_VERSION`. A plugin declares plugin version, supported API range, and compatible Hermes range before registration. Incompatible plugins fail closed, do not crash startup, appear in `hermes runtimes providers/doctor`, and cannot control agents.
 
 ```python
 class ManagedRuntimeAdapter(Protocol):
     name: str
+    api_version_range: str
 
     def capabilities(self) -> RuntimeCapabilities: ...
     def start(self, spec: StartSpec) -> ProviderHandle: ...
@@ -142,208 +114,153 @@ class ManagedRuntimeAdapter(Protocol):
     def events(self, handle: ProviderHandle, cursor: str | None) -> ProviderEventPage: ...
 ```
 
-Providers register through a generic plugin-context hook. Registration rejects duplicate names and validates protocol compliance. The adapter receives structured values only; it does not receive raw gateway events or arbitrary command strings.
+`start` is optional/capability-gated; attach-only providers report unsupported. Provider registration is owner-scoped and generation-scoped. Partial plugin load failure, disable, unload, force reload, and test reset remove only that owner’s registrations. Existing handles become provider-missing; they are never deleted or stopped.
 
-### 4.4 Core service
+Private reconnect handles are validated and encrypted/protected as appropriate for local profile storage; public DTOs receive separately sanitized metadata. Private handles, raw transcripts, prompts, terminal output, environment values, secrets, unrestricted paths, and raw provider exceptions never reach operator projections or support bundles.
 
-A `ManagedRuntimeService` owns:
+## 6. Store, migrations, and atomic operations
 
-- provider lookup;
-- durable SQLite persistence;
-- lease acquisition and compare-and-swap updates;
-- idempotency enforcement;
-- capability checks;
-- bounded adapter calls;
-- stale detection;
-- event append and pagination;
-- redaction;
-- aggregation with native Hermes work;
-- rendering DTOs for CLI, gateway, RPC, and dashboard.
+The profile-scoped SQLite DB lives under `HERMES_HOME/runtime/managed_runtimes.db` and uses tracked connections, busy timeout, WAL fallback, `synchronous=FULL`, foreign keys, short transactions, explicit close, and versioned forward-only migrations.
 
-The service is profile-scoped under `HERMES_HOME` and uses the same home/config resolution rules as the rest of Hermes.
+Required tables include agents, runtime handles, runs, events, control operations, confirmation challenges, idempotency records, reconciliation claims, rate-limit records if durable rate limiting is claimed, and schema metadata.
 
-### 4.5 Aggregated agent view
+Migration behavior:
+- transactional migration under `BEGIN IMMEDIATE`;
+- preflight restore point/backup;
+- unsupported newer schema fails closed as `SCHEMA_TOO_NEW`;
+- disabling/rolling back code never destructively downgrades or deletes the DB;
+- corruption/migration failure disables managed controls without crashing native Hermes and is surfaced by doctor.
 
-A shared query function returns a versioned `AgentView` union for:
+### 6.1 Confirmation and idempotency transaction
 
-- native background processes;
-- Hermes `/background` tasks;
-- asynchronous delegations;
-- Kanban workers where already available;
-- managed external runtimes.
+Destructive controls use `prepare_control`, which emits a random short-lived single-use challenge bound to:
 
-Existing fields remain backward-compatible. New records expose `source`, `kind`, `status`, `health`, `capabilities`, and optional managed-runtime detail.
+```text
+actor + source surface + runtime_id + runtime_version + active_run_id + action + normalized payload fingerprint
+```
 
-## 5. Operator interfaces
+Confirmation has confirm/cancel only; no persistent “always approve.” In one `BEGIN IMMEDIATE` transaction, Hermes:
+1. consumes and validates the confirmation when required;
+2. inserts/reserves a unique idempotency claim with canonical request fingerprint;
+3. rejects same key/different fingerprint;
+4. acquires mutation lease/fence token;
+5. appends `control.requested`;
+6. commits before provider invocation.
 
-### 5.1 Slash commands
+The provider call runs outside the transaction. Only the reservation/fence owner may persist the outcome. Concurrent identical requests return pending or recorded outcome and invoke the provider once.
 
-- `/agents` — aggregate native and managed activity.
-- `/agent <id>` — detailed status, capabilities, current action, last event, and stale/blocked reason.
-- `/agent prompt <id> <message>` — send one structured prompt/steer request.
-- `/agent pause <id>`
-- `/agent resume <id>`
-- `/agent cancel <id>` — cancel current run.
-- `/agent stop <id>` — terminate runtime, subject to provider capability and policy.
-- `/agent events <id>` — bounded recent audit events.
+### 6.2 Unknown outcomes
 
-Read-only commands never interrupt the current Hermes turn. Mutating commands are gateway-admin-only and pass through the same centralized authorization path.
+`mutation_lease_ttl >= provider_timeout + persistence/reconciliation margin`. Lease expiry never clears uncertainty. If a call times out or owner identity is lost:
+- persist `outcome_unknown`;
+- retain/increment fence generation;
+- set health degraded and control state uncertain;
+- reject later mutation;
+- reconcile by provider operation ID/evidence;
+- require a separately confirmed rescue if evidence cannot resolve it.
 
-### 5.2 RPC/API
+## 7. Bootstrap, reconciliation, and heartbeat ownership
 
-Versioned methods:
+Configuration names logical agents and provider-owned aliases. No chat or model input supplies raw process/session targets.
 
-- `agents.list`
-- `agents.get`
-- `agents.events`
-- `agents.control`
+`ManagedRuntimeReconciler` materializes configured agents, starts/attaches only through capabilities, and owns periodic inspection. Per-runtime reconciliation claims use process identity, generation, expiry, and CAS takeover. Reconciliation leases are separate from mutation leases.
 
-The existing `agents.list` response remains compatible while adding managed records. Control requests use an action enum, structured payload, and idempotency key.
+- Startup compares config, store, provider registry, and live provider evidence.
+- One owner writes observations and heartbeat.
+- Read surfaces may request refresh but do not spawn competing loops.
+- Missed inspections transition health to stale after configured threshold without rewriting nominal runtime/run state.
+- Provider unload marks unavailable/provider-missing.
+- Feature disable stops reconciliation and rejects new control but does not stop the runtime or erase state.
 
-### 5.3 Dashboard
+## 8. Authorization and actor derivation
 
-V1 adds a compact managed-agent surface rather than the full Office vision:
+- Messaging mutation requires an explicit configured platform admin: slash gating must be enabled and authenticated user must be in the scoped admin list.
+- Legacy unrestricted slash mode is insufficient.
+- Group mutation additionally requires scoped group admin and `managed_runtime.gateway.allow_group_mutations: true`.
+- Dashboard/API actor comes from verified session/token principal.
+- RPC actor comes from authenticated transport/session context.
+- CLI actor is a deterministic local profile/operator principal.
+- Missing principal fails closed.
+- JSON/request payload actor fields are ignored.
 
-- agent cards/list;
-- state and health;
-- current action and phase/gate;
-- last event and update age;
-- supported control buttons;
-- confirmation for stop/cancel;
-- auto-refresh through the existing RPC transport.
+Read-only `/agents`, `/agent`, and events remain non-interrupting during active turns.
 
-### 5.4 Notifications
+## 9. Shared operator contract
 
-The core emits local lifecycle events. Delivery policy remains outside the provider adapter.
+A versioned `AgentView` aggregates native processes, active turns, background tasks, delegations, existing workers, and managed runtimes. Legacy `agents.list.processes` stays byte-shape compatible.
 
-For the Polaris deployment, the existing no-agent Codex supervisor consumes runtime transitions and sends:
+Overview groups **Native Hermes** and **Managed External**. Managed rows show name/short ID, provider, runtime status, run status, health, control state, age, and current action. Detail order is identity → state axes/provenance → action/block reason → controls → events.
 
-- immediate state/gate/commit/block/recovery/completion events;
-- immediate delivery failures as separate evidence;
-- bounded heartbeat while active;
-- no healthy-tick spam.
+Sort priority: control uncertain → provider missing/unavailable → stale → blocked/failed → running/starting → paused → completed/stopped. Bounded fields have deterministic truncation; full safe detail is available through `/agent`.
 
-## 6. V1 provider boundary
+Every action exposes supported/enabled/disabled reason/requires confirmation/danger level. Stale, provider-missing, and uncertain records retain read-only inspect/events but disable mutation.
 
-V1 supports **trusted local runtimes**. The core ships only:
+### 9.1 Stable errors
 
-- the provider ABC and registry;
-- the control service/store;
-- a deterministic fake adapter used by tests and local demos.
+Every transport projects a stable symbolic code, safe message, recovery, retryability, correlation/operation ID, and optional retry-after. Required codes include:
 
-The concrete Codex Goal adapter ships as a standalone plugin outside the Hermes core repository. It may start or attach to explicitly allowlisted local sessions and translate typed control actions into Codex/tmux operations. Tmux parsing and terminal semantics never leak into the core service.
+`FEATURE_DISABLED`, `PROVIDER_NOT_FOUND`, `PROVIDER_INCOMPATIBLE`, `AGENT_NOT_CONFIGURED`, `TARGET_AMBIGUOUS`, `CAPABILITY_UNSUPPORTED`, `EXPLICIT_ADMIN_REQUIRED`, `GROUP_MUTATION_DISABLED`, `CONFIRMATION_REQUIRED`, `CONFIRMATION_EXPIRED`, `CONFIRMATION_MISMATCH`, `CONFIRMATION_CONSUMED`, `IDEMPOTENCY_CONFLICT`, `CONTROL_BUSY`, `OUTCOME_UNKNOWN`, `RUNTIME_STALE`, `PROVIDER_UNAVAILABLE`, `SCHEMA_TOO_NEW`, `RATE_LIMITED`.
 
-ACP runtimes are intentionally deferred. The ABC must not preclude ACP, but V1 acceptance does not require an ACP adapter.
+## 10. Interfaces and operator journey
 
-## 7. Safety and authorization
+Operator CLI:
 
-1. Managed runtimes are disabled by default in `config.yaml`.
-2. Local providers and controllable agents are explicitly allowlisted out-of-band.
-3. Non-secret behavior belongs in `config.yaml`, not new `HERMES_*` variables.
-4. The model/chat cannot register arbitrary executables, PIDs, tmux sessions, or workdirs.
-5. Mutating messaging commands require gateway admin authorization.
-6. Group-chat mutation is disabled by default.
-7. Provider calls receive structured argv/identifiers; no shell expansion.
-8. `prompt` payload length and control-action rate are bounded.
-9. Every mutation records actor, source surface, idempotency key, request, and outcome.
-10. Raw transcripts, environment variables, secrets, and unrestricted paths are never returned by list/status/event DTOs.
-11. Provider timeouts on mutation are marked `outcome_unknown`; Hermes does not automatically retry.
-12. Stop escalation is provider policy, not a generic `kill -9` fallback.
+```text
+hermes runtimes providers [--json]
+hermes runtimes add --id ID --provider NAME --alias ALIAS
+hermes runtimes attach ID
+hermes runtimes start ID
+hermes runtimes list|get|events|doctor [ID] [--json]
+hermes runtimes reconcile ID
+hermes runtimes enable|disable ID
+hermes runtimes support-bundle --output PATH
+```
 
-## 8. Reliability and failure semantics
+`doctor` works while feature/provider is disabled and checks config, provider/API compatibility, schema/migrations, explicit-admin setup, reconciler/heartbeat, fences, and redaction.
 
-- Read-only inspection uses bounded timeout, retry, and backoff.
-- Lease acquisition prevents two operators/surfaces from mutating the same runtime concurrently.
-- Duplicate idempotency keys return the recorded outcome.
-- A lost heartbeat becomes `stale`; it does not become `failed` without evidence.
-- Gateway restart preserves store state and recovers inspection.
-- External runtime loss is detected independently of gateway health.
-- Notification failure does not roll back a successful control action.
-- Adapter exceptions are sanitized before persistence or display.
-- The existing supervisor remains the deployment fallback when managed runtimes are disabled or rolled back.
+Session/gateway commands remain `/agents`, `/agent <id>`, `/agent events`, and capability-aware prompt/pause/resume/cancel/stop. CLI/gateway/Desktop/dashboard use the same prepare-confirm protocol.
 
-## 9. Testing strategy
+RPC remains additive: `agents.list|get|events|prepare_control|control`. Dashboard exposes authenticated equivalent APIs. Desktop migrates to typed RPC after parity, with legacy `slash.exec` fallback only for older backends returning method-not-found.
 
-### Contract and store
+Dashboard uses responsive list/detail layout; differentiates disabled, empty, loading, refreshing, refresh-failed last-known-data, stale, provider missing, unauthorized, group denied, and backend error states. Destructive dialogs focus Cancel first, trap focus, prevent dismissal while submitting, use no color-only meaning, and announce meaningful transitions via `aria-live`.
 
-- provider protocol-compliance tests;
-- state-machine invariant tests;
-- lease concurrency and expiry tests;
-- idempotency tests;
-- event ordering and pagination tests;
-- profile-home isolation tests;
-- redaction tests.
+Freshness/provenance includes provider, observed/persisted/inspected/heartbeat/event times, data age, stale threshold, and live/cached/refreshing/reconciling/refresh-failed state.
 
-### Surface integration
+## 11. Event delivery and fallback ownership
 
-- CLI `/agents` backward compatibility;
-- gateway read-only bypass behavior;
-- admin authorization for mutations;
-- TUI/Desktop RPC compatibility;
-- dashboard control confirmation and disabled-capability behavior.
+Core appends durable lifecycle/control events before fanout. Delivery is outside adapters. Delivery failure appends separate sanitized evidence and never rolls back a confirmed control result.
 
-### Failure injection
+During Polaris soak, the old supervisor remains the fallback observer/notifier, but exactly one system owns mutation. Duplicate notification is tolerable temporarily; competing control ownership is not. Healthy ticks remain silent; transitions and bounded active heartbeat are delivered.
 
-- adapter read timeout and recovery;
-- mutation timeout with unknown outcome;
-- duplicate command from two surfaces;
-- stale heartbeat;
-- runtime disappears;
-- gateway restart during live runtime;
-- notification delivery failure.
+## 12. Testing and rollout
 
-### Real canary
+Tests include contract/state invariants, migration/crash/corruption, multi-connection races, confirmation replay/expiry/mismatch, idempotency fingerprint races, timeout-that-continues, fence/reconcile/rescue, heartbeat owner takeover, plugin partial-load/unload, explicit admin/group gates, event-loop responsiveness, redaction/support bundle, legacy projection compatibility, degraded UI/accessibility, Desktop old-backend fallback, and real temp `HERMES_HOME` E2E.
 
-- standalone Codex adapter plugin against an isolated allowlisted tmux Goal;
-- attach, inspect, prompt, pause/resume, cancel where supported, and stop;
-- live Telegram `/agents` and `/agent` verification;
-- dashboard/API verification;
-- rollback rehearsal proving the existing supervisor continues safely.
+The standalone Codex adapter uses structured sidecar/provider events and operation IDs. Tmux may supervise or accept bounded typed input inside the plugin, but not provide canonical state from pane/scrollback inference. Unsupported pause/cancel/stop capabilities remain false.
 
-## 10. Rollout
+Rollout:
+1. land reviewed core contracts disabled;
+2. deploy exact core/plugin versions disabled;
+3. run doctor/support bundle and native regression probes;
+4. enable one disposable agent;
+5. inject failures and rehearse rollback;
+6. soak for at least 24 hours unless the chair explicitly approves a shorter evidence window;
+7. attach the live goal only after security/reality/chair PASS and Axiom precheck;
+8. preserve fallback until evidence supports retirement.
 
-1. Land core schema/service/ABC behind disabled config.
-2. Extend query-only agent surfaces.
-3. Add authorized control surfaces.
-4. Build and test the standalone Codex adapter plugin.
-5. Canary against an isolated Codex Goal.
-6. Enable for the live GBrain Goal only after the canary and Axiom pre-check pass.
-7. Preserve the existing watchdog until soak completes.
-8. Remove duplicate supervisor logic only after evidence shows the managed runtime is stable.
+Rollback disables reconciliation/control, preserves DB and external runtime, marks missing provider unavailable, and restores legacy operator behavior. Schema is never destructively downgraded.
 
-## 11. Non-goals
+## 13. Acceptance and review gate
 
-V1 does not include:
+Implementation may begin only when a fresh chair confirms all source-supported P0/P1 findings are represented here and in the implementation plan, deterministic receipts validate, and unresolved upstream decisions are honestly labeled.
 
-- remote ACP runtime implementation;
-- workflow DAG/pipeline execution;
-- artifact-contract orchestration;
-- thread-bound direct-agent routing;
-- arbitrary executable discovery;
-- model-facing managed-runtime tools;
-- group-chat mutation by default;
-- destructive automatic escalation;
-- a 3D Office dashboard.
-
-## 12. Acceptance criteria
-
-1. A configured local external agent remains visible across gateway restarts.
-2. `/agents`, gateway messaging, RPC/Desktop, and dashboard report the same managed runtime identity and state.
-3. Operators can inspect and invoke only provider-declared controls.
-4. Mutating controls are admin-gated, idempotent, lease-protected, bounded, and audited.
-5. Stale/lost runtimes cannot appear healthy indefinitely.
-6. Existing native `/agents` records remain compatible.
-7. No prompt-cache mutation or new always-injected model tool is introduced.
-8. The Codex adapter contains no core Codex/tmux special case.
-9. Fake-adapter tests and real Codex canary pass.
-10. Disabling the feature restores the previous `/agents` and supervisor behavior without losing the external runtime.
-
-## 13. Review gate
-
-The canonical issue, this design, and the implementation plan must be reviewed independently by:
-
-- Claude Code CLI: CEO, Engineering, DevEx;
-- OpenAI Codex CLI: CEO, Engineering, DevEx;
-- a fresh chair that reconciles disagreements and emits a terminal verdict.
-
-Implementation begins only after all source-supported P0/P1 findings are resolved or explicitly accepted by the chair with rationale.
+Acceptance requires:
+- visibility across process restarts without query-triggered health;
+- identical identity/state axes across all surfaces;
+- capability-only controls with trusted actors and single-use confirmations;
+- atomic idempotency/lease/fence behavior and uncertainty rescue;
+- ownership-safe plugin lifecycle and compatibility diagnostics;
+- no prompt-cache mutation, core Codex special case, raw target injection, or lifecycle screen scraping;
+- native `/agents` and legacy RPC compatibility;
+- fake-provider E2E, external plugin canary, security/reality review, rollback rehearsal, and Axiom evidence;
+- disabling the feature leaves the external runtime alive and recoverable.
