@@ -264,6 +264,7 @@ async def test_stream_send_long_retry_after_fails_fast(telegram_adapter):
 
     assert result.success is False
     assert result.retryable is True
+    assert result.retry_after == 270.0
     assert result.error == "flood_control:270.0"
     telegram_adapter._bot.send_message.assert_awaited_once()
 
