@@ -4709,6 +4709,68 @@ class TestRetryExhaustion:
         assert "UnboundLocalError" not in result.get("error", "")
         assert "bad messages" in result["error"]
 
+    def test_api_error_fallback_receives_classified_reason_after_max_retries(self, agent):
+        """Max-retry fallback activation must preserve the classified API failure reason."""
+        self._setup_agent(agent)
+
+        class _OverloadedError(Exception):
+            status_code = 503
+
+            def __str__(self):
+                return "Error code: 503 - provider overloaded"
+
+        agent.client.chat.completions.create.side_effect = _OverloadedError()
+        captured_reasons = []
+
+        def _capture_fallback(reason=None):
+            captured_reasons.append(reason)
+            return False
+
+        from agent import conversation_loop as _conv_loop
+        with (
+            patch.object(agent, "_persist_session"),
+            patch.object(agent, "_save_trajectory"),
+            patch.object(agent, "_cleanup_task_resources"),
+            patch.object(agent, "_try_activate_fallback", side_effect=_capture_fallback),
+            patch("run_agent.time", self._make_fast_time_mock()),
+            patch.object(_conv_loop, "time", self._make_fast_time_mock()),
+            patch.object(_conv_loop, "jittered_backoff", lambda *a, **k: 0.0),
+        ):
+            result = agent.run_conversation("hello")
+
+        assert result.get("completed") is False
+        assert captured_reasons
+        assert captured_reasons[-1] == FailoverReason.overloaded
+
+    def test_non_retryable_api_error_fallback_receives_classified_reason(self, agent):
+        """Non-retryable classified API failures must pass their reason to fallback activation."""
+        self._setup_agent(agent)
+
+        class _ModelNotFoundError(Exception):
+            status_code = 404
+
+            def __str__(self):
+                return "Error code: 404 - model not found"
+
+        agent.client.chat.completions.create.side_effect = _ModelNotFoundError()
+        captured_reasons = []
+
+        def _capture_fallback(reason=None):
+            captured_reasons.append(reason)
+            return False
+
+        with (
+            patch.object(agent, "_persist_session"),
+            patch.object(agent, "_save_trajectory"),
+            patch.object(agent, "_cleanup_task_resources"),
+            patch.object(agent, "_try_activate_fallback", side_effect=_capture_fallback),
+        ):
+            result = agent.run_conversation("hello")
+
+        assert result.get("completed") is False
+        assert captured_reasons
+        assert captured_reasons[-1] == FailoverReason.model_not_found
+
 
 # ---------------------------------------------------------------------------
 # Conversation history mutation
