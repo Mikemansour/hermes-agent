@@ -5354,6 +5354,7 @@ class TelegramAdapter(BasePlatformAdapter):
                                     success=False,
                                     error=f"flood_control:{wait}",
                                     retryable=True,
+                                    retry_after=wait,
                                 )
                             if _send_attempt < 2:
                                 wait = float(retry_after) if retry_after is not None else 1.0
