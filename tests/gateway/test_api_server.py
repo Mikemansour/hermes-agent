@@ -676,6 +676,64 @@ class TestHealthEndpoint:
             assert resp.headers.get("X-XSS-Protection") == "0"
             assert resp.headers.get("Referrer-Policy") == "no-referrer"
 
+    @pytest.mark.asyncio
+    async def test_health_returns_ok(self, adapter):
+        app = _create_app(adapter)
+        async with TestClient(TestServer(app)) as cli:
+            resp = await cli.get("/health")
+            assert resp.status == 200
+            data = await resp.json()
+            assert data["status"] == "ok"
+            assert data["platform"] == "hermes-agent"
+
+    @pytest.mark.asyncio
+    async def test_health_omits_release_sha_when_unset(self, adapter, monkeypatch):
+        monkeypatch.delenv("HERMES_RELEASE_SHA", raising=False)
+        app = _create_app(adapter)
+        async with TestClient(TestServer(app)) as cli:
+            resp = await cli.get("/health")
+            assert resp.status == 200
+            assert "release_sha" not in await resp.json()
+
+    @pytest.mark.asyncio
+    async def test_health_reports_deployed_release_sha(
+        self, adapter, monkeypatch, tmp_path
+    ):
+        from hermes_cli import release_identity
+
+        release_sha = "fedcba9876543210fedcba9876543210fedcba98"
+        manifest = tmp_path / "HERMES_RELEASE.json"
+        manifest.write_text(
+            json.dumps({"schema_version": 1, "release_sha": release_sha}),
+            encoding="utf-8",
+        )
+        monkeypatch.setattr(release_identity, "_RELEASE_MANIFEST_PATH", manifest)
+        monkeypatch.setenv("HERMES_RELEASE_SHA", release_sha)
+        app = _create_app(adapter)
+        async with TestClient(TestServer(app)) as cli:
+            resp = await cli.get("/health")
+            assert resp.status == 200
+            assert (await resp.json())["release_sha"] == release_sha
+
+    @pytest.mark.asyncio
+    async def test_health_returns_503_for_release_mismatch(
+        self, adapter, monkeypatch, tmp_path
+    ):
+        from hermes_cli import release_identity
+
+        manifest = tmp_path / "HERMES_RELEASE.json"
+        manifest.write_text(
+            json.dumps({"schema_version": 1, "release_sha": "0" * 40}),
+            encoding="utf-8",
+        )
+        monkeypatch.setattr(release_identity, "_RELEASE_MANIFEST_PATH", manifest)
+        monkeypatch.setenv("HERMES_RELEASE_SHA", "1" * 40)
+        app = _create_app(adapter)
+
+        async with TestClient(TestServer(app)) as cli:
+            resp = await cli.get("/health")
+            assert resp.status == 503
+            assert "mismatch" in (await resp.json())["release_identity_error"]
 
     @pytest.mark.asyncio
     async def test_health_reports_version(self, adapter):

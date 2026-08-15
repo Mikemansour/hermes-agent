@@ -1051,6 +1051,8 @@ def write_runtime_status(
     clear_profile_platforms: bool = False,
 ) -> None:
     """Persist gateway runtime health information for diagnostics/status."""
+    from hermes_cli.release_identity import get_release_sha
+
     path = _get_runtime_status_path()
     payload = _read_json_file(path) or _build_runtime_status_record()
     previous_payload = copy.deepcopy(payload)
@@ -1075,6 +1077,11 @@ def write_runtime_status(
     payload["argv"] = current_record["argv"]
     payload["start_time"] = current_record["start_time"]
     payload["updated_at"] = _utc_now_iso()
+    release_sha = get_release_sha()
+    if release_sha is None:
+        payload.pop("release_sha", None)
+    else:
+        payload["release_sha"] = release_sha
 
     if gateway_state is not _UNSET:
         payload["gateway_state"] = gateway_state
