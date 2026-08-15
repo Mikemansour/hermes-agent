@@ -29436,6 +29436,11 @@ async def start_gateway(config: Optional[GatewayConfig] = None, replace: bool = 
                  Useful for systemd services to avoid restart-loop deadlocks
                  when the previous process hasn't fully exited yet.
     """
+    # Fail before locks, PID files, adapters, or platform network calls if a
+    # production service loaded a tree other than the sealed expected release.
+    from hermes_cli.release_identity import validate_release_identity
+    validate_release_identity()
+
     # Enable interactive exec approval for dangerous commands on messaging
     # platforms. Set here (not at module import) so incidental imports of
     # gateway.run from CLI/tool code do not poison HERMES_EXEC_ASK.

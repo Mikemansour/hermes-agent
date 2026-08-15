@@ -57,6 +57,11 @@ if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
 from hermes_cli import __version__, __release_date__
+from hermes_cli.release_identity import (
+    ReleaseIdentityError,
+    release_identity_fields,
+    validate_release_identity,
+)
 from hermes_cli.config import (
     build_cron_model_impact,
     cfg_get,
@@ -327,6 +332,10 @@ def _eager_reconcile_own_session_db() -> None:
 
 @asynccontextmanager
 async def _lifespan(app: "FastAPI"):
+    # Production supplies HERMES_RELEASE_SHA as an independent expectation.
+    # Refuse to serve from a missing/mismatched release tree before accepting
+    # any HTTP or WebSocket work.
+    validate_release_identity()
     app.state.event_channels = {}  # dict[str, set]
     app.state.event_lock = asyncio.Lock()
     app.state.pty_active_session_files = {}  # dict[str, Path]
@@ -3253,10 +3262,23 @@ async def get_ssh_ownership(request: Request):
 @app.get("/api/health")
 async def get_health():
     """Lightweight process liveness for desktop/backend readiness probes."""
+    try:
+        identity = release_identity_fields()
+    except ReleaseIdentityError as exc:
+        return JSONResponse(
+            {
+                "ok": False,
+                "version": __version__,
+                "auth_required": bool(getattr(app.state, "auth_required", False)),
+                "release_identity_error": str(exc),
+            },
+            status_code=503,
+        )
     return {
         "ok": True,
         "version": __version__,
         "auth_required": bool(getattr(app.state, "auth_required", False)),
+        **identity,
     }
 
 

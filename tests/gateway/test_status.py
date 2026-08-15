@@ -192,6 +192,44 @@ class TestGatewayRuntimeStatus:
         assert payload["pid"] == os.getpid(), "PID should be overwritten, not preserved via setdefault"
         assert payload["start_time"] != 1000.0, "start_time should be overwritten on restart"
 
+    def test_write_runtime_status_reports_deployed_release_sha(
+        self, tmp_path, monkeypatch
+    ):
+        from hermes_cli import release_identity
+
+        release_sha = "0123456789abcdef0123456789abcdef01234567"
+        manifest = tmp_path / "HERMES_RELEASE.json"
+        manifest.write_text(
+            json.dumps({"schema_version": 1, "release_sha": release_sha}),
+            encoding="utf-8",
+        )
+        monkeypatch.setattr(release_identity, "_RELEASE_MANIFEST_PATH", manifest)
+        monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+        monkeypatch.setenv("HERMES_RELEASE_SHA", release_sha)
+
+        status.write_runtime_status(gateway_state="running")
+
+        assert status.read_runtime_status()["release_sha"] == release_sha
+
+    def test_write_runtime_status_removes_stale_release_sha_when_unset(
+        self, tmp_path, monkeypatch
+    ):
+        monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+        monkeypatch.delenv("HERMES_RELEASE_SHA", raising=False)
+        (tmp_path / "gateway_state.json").write_text(
+            json.dumps(
+                {
+                    "gateway_state": "running",
+                    "release_sha": "stale-release",
+                    "platforms": {},
+                }
+            ),
+            encoding="utf-8",
+        )
+
+        status.write_runtime_status(active_agents=0)
+
+        assert "release_sha" not in status.read_runtime_status()
 
     def test_runtime_status_running_pid_rejects_pid_reused_by_other_profile(self, monkeypatch):
         """Regression (user report): a stale profile's recycled PID must not be

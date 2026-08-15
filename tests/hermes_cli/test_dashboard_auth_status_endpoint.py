@@ -13,6 +13,8 @@ smoke test against staging Portal.
 
 from __future__ import annotations
 
+import json
+
 import pytest
 from fastapi.testclient import TestClient
 
@@ -65,6 +67,46 @@ def test_status_reports_auth_required_in_gated_mode(gated_client):
     body = r.json()
     assert body["auth_required"] is True
     assert body["auth_providers"] == ["stub"]
+
+
+def test_health_reports_deployed_release_sha_when_set(
+    gated_client, monkeypatch, tmp_path
+):
+    from hermes_cli import release_identity
+
+    release_sha = "0123456789abcdef0123456789abcdef01234567"
+    manifest = tmp_path / "HERMES_RELEASE.json"
+    manifest.write_text(
+        json.dumps({"schema_version": 1, "release_sha": release_sha}),
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(release_identity, "_RELEASE_MANIFEST_PATH", manifest)
+    monkeypatch.setenv("HERMES_RELEASE_SHA", release_sha)
+
+    r = gated_client.get("/api/health")
+
+    assert r.status_code == 200
+    assert r.json()["release_sha"] == release_sha
+
+
+def test_health_fails_when_release_identity_mismatches(
+    gated_client, monkeypatch, tmp_path
+):
+    from hermes_cli import release_identity
+
+    manifest = tmp_path / "HERMES_RELEASE.json"
+    manifest.write_text(
+        json.dumps({"schema_version": 1, "release_sha": "0" * 40}),
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(release_identity, "_RELEASE_MANIFEST_PATH", manifest)
+    monkeypatch.setenv("HERMES_RELEASE_SHA", "1" * 40)
+
+    r = gated_client.get("/api/health")
+
+    assert r.status_code == 503
+    assert r.json()["ok"] is False
+    assert "mismatch" in r.json()["release_identity_error"]
 
 
 

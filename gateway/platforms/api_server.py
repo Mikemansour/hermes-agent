@@ -95,6 +95,7 @@ from gateway.platforms.base import (
 from agent.redact import redact_sensitive_text
 from agent.interrupt_compat import request_hard_interrupt
 from gateway.readiness import collect_runtime_readiness
+from hermes_cli.release_identity import ReleaseIdentityError, release_identity_fields
 
 from agent.secret_scope import UnscopedSecretError as _UnscopedSecretError
 from agent.secret_scope import get_secret as _scoped_get_secret
@@ -2962,8 +2963,25 @@ class APIServerAdapter(BasePlatformAdapter):
 
     async def _handle_health(self, request: "web.Request") -> "web.Response":
         """GET /health — simple health check."""
+        try:
+            identity = release_identity_fields()
+        except ReleaseIdentityError as exc:
+            return web.json_response(
+                {
+                    "status": "error",
+                    "platform": "hermes-agent",
+                    "version": _hermes_version(),
+                    "release_identity_error": str(exc),
+                },
+                status=503,
+            )
         return web.json_response(
-            {"status": "ok", "platform": "hermes-agent", "version": _hermes_version()}
+            {
+                "status": "ok",
+                "platform": "hermes-agent",
+                "version": _hermes_version(),
+                **identity,
+            }
         )
 
     async def _handle_health_detailed(self, request: "web.Request") -> "web.Response":
@@ -2976,6 +2994,18 @@ class APIServerAdapter(BasePlatformAdapter):
         auth_err = self._check_auth(request)
         if auth_err:
             return auth_err
+        try:
+            identity = release_identity_fields()
+        except ReleaseIdentityError as exc:
+            return web.json_response(
+                {
+                    "status": "error",
+                    "platform": "hermes-agent",
+                    "version": _hermes_version(),
+                    "release_identity_error": str(exc),
+                },
+                status=503,
+            )
 
         from gateway.status import (
             derive_gateway_busy,
@@ -3006,6 +3036,7 @@ class APIServerAdapter(BasePlatformAdapter):
             "readiness": readiness,
             "platform": "hermes-agent",
             "version": _hermes_version(),
+            **identity,
             "gateway_state": gw_state,
             "platforms": runtime.get("platforms", {}),
             "active_agents": gw_active,
